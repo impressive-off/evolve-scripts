@@ -40,6 +40,9 @@ local spawn_idx = imgui.new.int(0)
 
 local global_suggest = imgui.new.bool(true)
 
+local btn_fx, btn_fy = -1, -1
+local pos_edit = false
+
 local force_reposition = false
 
 local active_dialog = { id = -1, is_pass = false, is_gauth = false }
@@ -49,6 +52,10 @@ local last_overlay_click = 0
 local lastActivePass, wasActivePass = nil, false
 local lastActiveGauth, wasActiveGauth = nil, false
 local pendingClose = false
+local cursorTex = nil
+local main_drawn = false
+local overlay_drawn = false
+local CURSOR_SIZE = 32
 
 local WM_KEYFIRST, WM_KEYLAST = 0x0100, 0x0109
 local WM_MOUSEFIRST, WM_MOUSELAST = 0x0200, 0x020E
@@ -56,6 +63,30 @@ local WM_MOUSEFIRST, WM_MOUSELAST = 0x0200, 0x020E
 local spawn_names = {u8'Не выбирать', u8'Точка выхода', u8'Личный дом', u8'Семейный дом', u8'Стандартный спавн', u8'Дом на колёсах', u8'Яхта'}
 local spawn_items = imgui.new["const char*"][#spawn_names](spawn_names)
 local nameToModel = { [1]=11711, [2]=3634, [3]=3603, [4]=1257, [5]=508, [6]=454 }
+
+pcall(ffi.cdef, "short GetAsyncKeyState(int vKey);")
+
+local function hasCustomPos()
+    return btn_fx >= 0 and btn_fy >= 0
+end
+
+local function rmbDown()
+    local ok, s = pcall(function() return ffi.C.GetAsyncKeyState(0x02) end)
+    return ok and bit.band(s, 0x8000) ~= 0
+end
+
+local function commitPos()
+    if not pos_edit then return end
+    local mx, my = getCursorPos()
+    local sw, sh = getScreenResolution()
+    btn_fx = math.max(0, math.min(1, mx / sw))
+    btn_fy = math.max(0, math.min(1, my / sh))
+    pos_edit = false
+    saveGlobalConfig()
+    renderWindow[0] = true
+    force_reposition = true
+    sampAddChatMessage("{FF2D55}[AutoLogin]{FFFFFF} Позиция кнопки сохранена.", -1)
+end
 
 local function sendCustomPassword(pass)
     local out_bs = raknetNewBitStream()
@@ -232,13 +263,15 @@ end
 
 function loadGlobalConfig()
     local globalPath = "AutoLogin\\global.ini"
-    local g_default = { main = { suggest = true } }
+    local g_default = { main = { suggest = true, posx = -1, posy = -1 } }
     local g_cfg = inicfg.load(g_default, globalPath)
     global_suggest[0] = g_cfg.main.suggest ~= false
+    btn_fx = tonumber(g_cfg.main.posx) or -1
+    btn_fy = tonumber(g_cfg.main.posy) or -1
 end
 
 function saveGlobalConfig()
-    local data = { main = { suggest = global_suggest[0] } }
+    local data = { main = { suggest = global_suggest[0], posx = btn_fx, posy = btn_fy } }
     inicfg.save(data, "AutoLogin\\global.ini")
 end
 
@@ -418,9 +451,14 @@ imgui.OnInitialize(function()
     else
         io.Fonts:AddFontDefault()
     end
+    local cursorPath = getGameDirectory() .. '\\mouse.png'
+    if doesFileExist(cursorPath) then
+        cursorTex = imgui.CreateTextureFromFile(cursorPath)
+    end
 end)
 
-imgui.OnFrame(function() return renderWindow[0] end, function()
+imgui.OnFrame(function() return renderWindow[0] end, function(self)
+    self.HideCursor = true
     local sw, sh = getScreenResolution()
     
     if force_reposition then
@@ -430,7 +468,7 @@ imgui.OnFrame(function() return renderWindow[0] end, function()
         imgui.SetNextWindowPos(imgui.ImVec2(sw / 2 - 410, sh / 2), imgui.Cond.FirstUseEver, imgui.ImVec2(0.5, 0.5))
     end
     
-    imgui.SetNextWindowSize(imgui.ImVec2(390, auto_login[0] and 460 or 410), imgui.Cond.Always)
+    imgui.SetNextWindowSize(imgui.ImVec2(390, auto_login[0] and 508 or 458), imgui.Cond.Always)
     
     if imgui.Begin("Evolve AutoLogin | " .. currentNick, renderWindow, imgui.WindowFlags.NoResize + imgui.WindowFlags.NoScrollbar) then
         
@@ -519,6 +557,23 @@ imgui.OnFrame(function() return renderWindow[0] end, function()
         if imgui.Button(u8"Открыть папку с аккаунтами", imgui.ImVec2(-1, 32)) then
             os.execute('explorer "' .. configDir .. '"')
         end
+
+        imgui.Spacing()
+
+        local default_w = 70
+        local pos_w = hasCustomPos() and (imgui.GetContentRegionAvail().x - default_w - imgui.GetStyle().ItemSpacing.x) or -1
+        if imgui.Button(u8"Изменить позицию кнопки##pos_btn", imgui.ImVec2(pos_w, 32)) then
+            pos_edit = true
+            pendingClose = true
+            sampAddChatMessage("{FF2D55}[AutoLogin]{FFFFFF} Наведите курсор и нажмите {FF2D55}ПКМ{FFFFFF}, чтобы установить позицию кнопки. {FF2D55}ESC{FFFFFF} - отмена.", -1)
+        end
+        if hasCustomPos() then
+            imgui.SameLine()
+            if imgui.Button("Default##pos_default", imgui.ImVec2(default_w, 32)) then
+                btn_fx, btn_fy = -1, -1
+                saveGlobalConfig()
+            end
+        end
         imgui.PopStyleColor(3)
 
         imgui.End()
@@ -536,10 +591,14 @@ imgui.OnFrame(function() return renderWindow[0] end, function()
         renderWindow[0] = false
         pendingClose = false
     end
+
+    main_drawn = renderWindow[0]
 end)
 
 imgui.OnFrame(
     function() 
+        if pos_edit then return true end
+
         if sampIsDialogActive() then
             local caption = sampGetDialogCaption()
             local text = sampGetDialogText()
@@ -577,10 +636,16 @@ imgui.OnFrame(
 
         return false
     end,
-    function()
+    function(self)
+        self.HideCursor = true
         local sw, sh = getScreenResolution()
 
-        if sampIsDialogActive() and (active_dialog.is_pass or active_dialog.is_gauth) then
+        if pos_edit then
+            local mx, my = getCursorPos()
+            imgui.SetNextWindowPos(imgui.ImVec2(mx, my), imgui.Cond.Always, imgui.ImVec2(0.5, 0.5))
+        elseif hasCustomPos() then
+            imgui.SetNextWindowPos(imgui.ImVec2(btn_fx * sw, btn_fy * sh), imgui.Cond.Always, imgui.ImVec2(0.5, 0.5))
+        elseif sampIsDialogActive() and (active_dialog.is_pass or active_dialog.is_gauth) then
             local calculated_offset = active_dialog.is_pass and PASS_OFFSET or GAUTH_OFFSET
             imgui.SetNextWindowPos(imgui.ImVec2(sw / 2, sh / 2 + calculated_offset), imgui.Cond.Always, imgui.ImVec2(0.5, 0.0))
         elseif custom_dialog.is_pass or custom_dialog.is_gauth then
@@ -592,12 +657,20 @@ imgui.OnFrame(
         imgui.PushStyleColor(imgui.Col.WindowBg, imgui.ImVec4(0.11, 0.12, 0.15, 0.95))
         imgui.PushStyleVarFloat(imgui.StyleVar.WindowRounding, 8.0)
 
-        if imgui.Begin("##HelperOverlayWindow", nil, imgui.WindowFlags.NoTitleBar + imgui.WindowFlags.NoResize + imgui.WindowFlags.AlwaysAutoResize + imgui.WindowFlags.NoMove) then
+        local overlay_flags = imgui.WindowFlags.NoTitleBar + imgui.WindowFlags.NoResize + imgui.WindowFlags.AlwaysAutoResize + imgui.WindowFlags.NoMove
+        if pos_edit then overlay_flags = overlay_flags + imgui.WindowFlags.NoInputs end
+
+        if imgui.Begin("##HelperOverlayWindow", nil, overlay_flags) then
             local is_pass = active_dialog.is_pass or custom_dialog.is_pass
             local is_gauth = active_dialog.is_gauth or custom_dialog.is_gauth
             local is_custom = custom_dialog.is_pass or custom_dialog.is_gauth
 
-            if is_pass then
+            if pos_edit and not (is_pass or is_gauth) then
+                imgui.Button(u8"Enter Password", imgui.ImVec2(-50, 38))
+                imgui.SameLine()
+                DrawIconButton("##cfg_preview", "gear", imgui.ImVec2(38, 38))
+
+            elseif is_pass then
                 local has_pass = ffi.string(pass_edit) ~= ""
                 if is_loaded and auto_pass[0] and has_pass then
                     if imgui.Button(u8"Enter Password", imgui.ImVec2(-50, 38)) then
@@ -668,6 +741,8 @@ imgui.OnFrame(
         end
         imgui.PopStyleVar()
         imgui.PopStyleColor()
+
+        overlay_drawn = pos_edit or active_dialog.is_pass or active_dialog.is_gauth or custom_dialog.is_pass or custom_dialog.is_gauth
     end
 )
 
@@ -728,6 +803,27 @@ function sampev.onShowTextDraw(id, data)
 end
 
 function onWindowMessage(msg, wparam, lparam)
+    if pos_edit then
+        if wparam == vkeys.VK_ESCAPE and (msg == 0x0100 or msg == 0x0101 or msg == 0x0104 or msg == 0x0105) then
+            consumeWindowMessage(true, true)
+            if msg == 0x0101 or msg == 0x0105 then
+                pos_edit = false
+                renderWindow[0] = true
+                force_reposition = true
+            end
+            return
+        end
+        if msg == 0x0204 then
+            consumeWindowMessage(true, true)
+            commitPos()
+            return
+        end
+        if msg >= 0x0201 and msg <= WM_MOUSELAST then
+            consumeWindowMessage(true, true)
+        end
+        return
+    end
+
     if not renderWindow[0] then return end
 
     local io = imgui.GetIO()
@@ -758,9 +854,53 @@ end
 
 function main()
     while not isSampAvailable() do wait(0) end
-    loadGlobalConfig() 
+    loadGlobalConfig()
     loadAccConfig()
-    
-    sampRegisterChatCommand('autologin', function() loadAccConfig(); loadGlobalConfig(); renderWindow[0] = not renderWindow[0] end)
-    wait(-1)
+
+    sampRegisterChatCommand('autologin', function()
+        if pos_edit then return end
+        loadAccConfig()
+        loadGlobalConfig()
+        renderWindow[0] = not renderWindow[0]
+    end)
+
+    local cursor_forced = false
+    local rmb_prev = rmbDown()
+    while true do
+        wait(0)
+
+        local rmb = rmbDown()
+        if pos_edit and rmb and not rmb_prev then
+            commitPos()
+        end
+        rmb_prev = rmb
+
+        local want_cursor = renderWindow[0] or pos_edit
+        if want_cursor and not cursor_forced then
+            sampToggleCursor(true)
+            cursor_forced = true
+        elseif not want_cursor and cursor_forced then
+            if not sampIsDialogActive() then sampToggleCursor(false) end
+            cursor_forced = false
+        end
+    end
 end
+
+imgui.OnFrame(
+    function()
+        return cursorTex ~= nil and (main_drawn or overlay_drawn)
+    end,
+    function(self)
+        self.HideCursor = true
+        local io = imgui.GetIO()
+        io.MouseDrawCursor = false
+        imgui.SetMouseCursor(imgui.MouseCursor.None)
+
+        local pos = io.MousePos
+        local dl = imgui.GetForegroundDrawList()
+        dl:AddImage(cursorTex, pos, imgui.ImVec2(pos.x + CURSOR_SIZE, pos.y + CURSOR_SIZE))
+
+        main_drawn = false
+        overlay_drawn = false
+    end
+)

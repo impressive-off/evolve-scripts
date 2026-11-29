@@ -104,6 +104,7 @@ inicfg.save(mainIni, directIni)
 local fromLauncher = mainIni.settings.fromLauncher == true
 
 local showMenu = imgui.new.bool(false)
+local CURSOR = { on = false, fg = true, refresh = false, t = 0 }
 local isOrgList = false
 local totalAFK, inStream, streamAFK = 0, 0, 0
 local admids = {}
@@ -976,11 +977,14 @@ local function frame()
 end
 
 function onWindowMessage(msg, wparam, lparam)
+    if msg == 0x0007 or msg == 0x0005 or msg == 0x0006 or msg == 0x001C then
+        CURSOR.refresh = true
+    end
+
     if showMenu[0] and wparam == vkeys.VK_ESCAPE then
         if msg == 0x0100 or msg == 0x0104 then
             consumeWindowMessage(true, false)
             showMenu[0] = false
-            imgui.ShowCursor = false
         elseif msg == 0x0101 or msg == 0x0105 then
             consumeWindowMessage(true, false)
         end
@@ -1011,7 +1015,25 @@ function onWindowMessage(msg, wparam, lparam)
         return
     end
 
-    if not S.live or showMenu[0] then return end
+    if showMenu[0] then
+        local okIo, io = pcall(imgui.GetIO)
+        if not okIo or not io then return end
+
+        local wantKeyboard = io.WantCaptureKeyboard or io.WantTextInput
+        local wantMouse = io.WantCaptureMouse and not (isKeyDown(32) and not io.WantTextInput)
+
+        if wantKeyboard and (msg == 0x0100 or msg == 0x0102 or msg == 0x0104 or msg == 0x0106) then
+            consumeWindowMessage(true, true)
+            return
+        end
+
+        if wantMouse and (msg >= 0x0200 and msg <= 0x020E) and msg ~= 0x0208 and msg ~= 0x020C then
+            consumeWindowMessage(true, true)
+        end
+        return
+    end
+
+    if not S.live then return end
 
     if msg == 0x0201 or msg == 0x0203 then
         if menu.open then
@@ -1087,10 +1109,6 @@ function main()
 
     while true do
         wait(0)
-        if showMenu[0] then
-            imgui.ShowCursor = true
-        end
-
         if chatCopyActive() then
             trackFontSize()
             calibrateScroll()
@@ -1106,6 +1124,7 @@ end
 function onScriptTerminate(scr, quitGame)
     if scr == thisScript() then
         applyCursor(false)
+        if CURSOR.on then pcall(sampToggleCursor, false) end
     end
 end
 
@@ -1392,7 +1411,44 @@ function sampev.onServerMessage(color, text)
     end
 end
 
-imgui.OnFrame(function() return showMenu[0] end, function(player)
+local settingsFrame = imgui.OnFrame(function()
+    if not showMenu[0] and CURSOR.on then
+        CURSOR.on = false
+        if not sampIsChatInputActive() and not sampIsDialogActive() then
+            pcall(sampToggleCursor, false)
+        end
+    end
+    return showMenu[0]
+end, function(player)
+    local freeLook = isKeyDown(32) and not imgui.GetIO().WantTextInput
+        and not sampIsChatInputActive() and not sampIsDialogActive()
+    player.HideCursor = true
+    S.ownsCursor = false
+
+    local okFg, fg = pcall(isGameWindowForeground)
+    if okFg then
+        if fg and not CURSOR.fg then CURSOR.refresh = true end
+        CURSOR.fg = fg
+    end
+    if CURSOR.refresh then
+        CURSOR.refresh = false
+        if CURSOR.on then
+            pcall(sampToggleCursor, false)
+            CURSOR.on = false
+        end
+    end
+
+    if CURSOR.on and os.clock() - CURSOR.t > 1 then
+        CURSOR.t = os.clock()
+        pcall(sampToggleCursor, true)
+    end
+
+    local wantCur = not freeLook
+    if wantCur ~= CURSOR.on then
+        CURSOR.on = wantCur
+        pcall(sampToggleCursor, wantCur)
+    end
+
     local style = imgui.GetStyle()
     style.WindowRounding = 6.0
     style.Colors[imgui.Col.WindowBg] = imgui.ImVec4(0.12, 0.12, 0.12, 0.94)
@@ -1505,4 +1561,8 @@ imgui.OnFrame(function() return showMenu[0] end, function(player)
         end
     end
     imgui.End()
+
+    pcall(imgui.SetMouseCursor, imgui.lib.ImGuiMouseCursor_None)
+    pcall(function() imgui.GetIO().MouseDrawCursor = false end)
 end)
+settingsFrame.HideCursor = true

@@ -58,6 +58,8 @@ local clickReleased = false
 local renderHidden = false
 local bindingKey = false
 
+local CURSOR = { on = false, fg = true, refresh = false, t = 0 }
+
 local hudX, hudY = 6, 270
 local menuX, menuY = nil, nil
 
@@ -239,11 +241,15 @@ HUD_TITLE_COLOR = imguiFloat3ToARGB(imguiTitleColor)
 HUD_FRIEND_COLOR = imguiFloat3ToARGB(imguiFriendColor)
 
 function onWindowMessage(msg, wparam, lparam)
+    if msg == 0x0007 or msg == 0x0005 or msg == 0x0006 or msg == 0x001C then
+        CURSOR.refresh = true
+    end
+
     if not showMenu[0] then return end
 
     local io = imgui.GetIO()
     local wantKeyboard = io.WantCaptureKeyboard or io.WantTextInput
-    local wantMouse = io.WantCaptureMouse
+    local wantMouse = io.WantCaptureMouse and not (isKeyDown(vkeys.VK_SPACE) and not io.WantTextInput)
 
     if wparam == vkeys.VK_ESCAPE then
         if msg == 0x0100 or msg == 0x0104 then
@@ -261,7 +267,8 @@ function onWindowMessage(msg, wparam, lparam)
         return
     end
 
-    if wantMouse and (msg >= WM_MOUSEFIRST and msg <= WM_MOUSELAST) then
+    local isMouseUp = (msg == 0x0202 or msg == 0x0205 or msg == 0x0208 or msg == 0x020C)
+    if wantMouse and (msg >= WM_MOUSEFIRST and msg <= WM_MOUSELAST) and not isMouseUp then
         consumeWindowMessage(true, true)
         return
     end
@@ -462,8 +469,39 @@ imgui.OnInitialize(function()
     colors[imgui.Col.ModalWindowDimBg] = imgui.ImVec4(0.10, 0.10, 0.10, 0.60)
 end)
 
-imgui.OnFrame(function() return showMenu[0] end, function(player)
-    player.HideCursor = false
+imgui.OnFrame(function()
+    if not showMenu[0] and CURSOR.on then
+        CURSOR.on = false
+        if not isMovingHud then pcall(sampToggleCursor, false) end
+    end
+    return showMenu[0]
+end, function(player)
+    local freeLook = isKeyDown(vkeys.VK_SPACE) and not imgui.GetIO().WantTextInput
+    player.HideCursor = true
+
+    local okFg, fg = pcall(isGameWindowForeground)
+    if okFg then
+        if fg and not CURSOR.fg then CURSOR.refresh = true end
+        CURSOR.fg = fg
+    end
+    if CURSOR.refresh then
+        CURSOR.refresh = false
+        if CURSOR.on then
+            pcall(sampToggleCursor, false)
+            CURSOR.on = false
+        end
+    end
+
+    if CURSOR.on and os.clock() - CURSOR.t > 1 then
+        CURSOR.t = os.clock()
+        pcall(sampToggleCursor, true)
+    end
+
+    local wantCursor = not freeLook
+    if wantCursor ~= CURSOR.on then
+        CURSOR.on = wantCursor
+        pcall(sampToggleCursor, wantCursor)
+    end
 
     local sx, sy = getScreenResolution()
     local scale = math.max(0.75, sy / 1080)
@@ -752,6 +790,8 @@ imgui.OnFrame(function() return showMenu[0] end, function(player)
                         showMenu[0] = false
                         isMovingHud = true
                         clickReleased = false
+                        pcall(sampToggleCursor, true)
+                        lockPlayerControl(true)
                         sampAddChatMessage("Нажмите ПКМ, чтобы зафиксировать позицию HUD.", -1)
                     end
 
@@ -846,6 +886,9 @@ imgui.OnFrame(function() return showMenu[0] end, function(player)
         end
     end
     imgui.End()
+
+    pcall(imgui.SetMouseCursor, imgui.lib.ImGuiMouseCursor_None)
+    pcall(function() imgui.GetIO().MouseDrawCursor = false end)
 end)
 
 local function cmdFriend(arg)
@@ -928,7 +971,6 @@ function main()
         end
 
         if isMovingHud then
-            showCursor(true)
             local mx, my = getCursorPos()
             local sx, sy = getScreenResolution()
             hudX = math.max(0, math.min(sx - 100, mx))
@@ -944,7 +986,8 @@ function main()
                 local saved = inicfg.save(cfg, configFile)
                 isMovingHud = false
                 clickReleased = false
-                showCursor(false)
+                lockPlayerControl(false)
+                pcall(sampToggleCursor, false)
                 if saved then
                     sampAddChatMessage("Позиция HUD сохранена!", -1)
                 else
@@ -1117,4 +1160,10 @@ function sampEvents.onSendCommand(text)
         showMenu[0] = not showMenu[0]
         return false
     end
+end
+
+function onScriptTerminate(scr, quitGame)
+    if scr ~= thisScript() then return end
+    if CURSOR.on or isMovingHud then pcall(sampToggleCursor, false) end
+    if isMovingHud then lockPlayerControl(false) end
 end

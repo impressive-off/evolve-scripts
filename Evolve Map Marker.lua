@@ -97,20 +97,20 @@ local GRID_STAGES = 24
 local SQUARE_SIZE = MAP_SIZE / GRID_STAGES
 
 local letters = {
-    "\xC0", "\xC1", "\xC2", "\xC3", "\xC4", "\xC5", "\xC6", "\xC7", "\xC8", "\xCA",
-    "\xCB", "\xCC", "\xCD", "\xCE", "\xCF", "\xD0", "\xD1", "\xD2", "\xD3", "\xD4",
-    "\xD5", "\xD6", "\xD7", "\xD8"
+    "\xC0", "\xC1", "\xC2", "\xC3", "\xC4", "\xC6", "\xC7", "\xC8", "\xCA", "\xCB",
+    "\xCC", "\xCD", "\xCE", "\xCF", "\xD0", "\xD1", "\xD2", "\xD3", "\xD4", "\xD5",
+    "\xD6", "\xD7", "\xD8", "\xDF"
 }
 
 local letterToRow = {
     ["\xC0"] = 1, ["\xE0"] = 1, ["\xC1"] = 2, ["\xE1"] = 2, ["\xC2"] = 3, ["\xE2"] = 3,
-    ["\xC3"] = 4, ["\xE3"] = 4, ["\xC4"] = 5, ["\xE4"] = 5, ["\xC5"] = 6, ["\xE5"] = 6,
-    ["\xC6"] = 7, ["\xE6"] = 7, ["\xC7"] = 8, ["\xE7"] = 8, ["\xC8"] = 9, ["\xE8"] = 9,
-    ["\xCA"] = 10, ["\xEA"] = 10, ["\xCB"] = 11, ["\xEB"] = 11, ["\xCC"] = 12, ["\xEC"] = 12,
-    ["\xCD"] = 13, ["\xED"] = 13, ["\xCE"] = 14, ["\xEE"] = 14, ["\xCF"] = 15, ["\xEF"] = 15,
-    ["\xD0"] = 16, ["\xF0"] = 16, ["\xD1"] = 17, ["\xF1"] = 17, ["\xD2"] = 18, ["\xF2"] = 18,
-    ["\xD3"] = 19, ["\xF3"] = 19, ["\xD4"] = 20, ["\xF4"] = 20, ["\xD5"] = 21, ["\xF5"] = 21,
-    ["\xD6"] = 22, ["\xF6"] = 22, ["\xD7"] = 23, ["\xF7"] = 23, ["\xD8"] = 24, ["\xF8"] = 24
+    ["\xC3"] = 4, ["\xE3"] = 4, ["\xC4"] = 5, ["\xE4"] = 5, ["\xC6"] = 6, ["\xE6"] = 6,
+    ["\xC7"] = 7, ["\xE7"] = 7, ["\xC8"] = 8, ["\xE8"] = 8, ["\xCA"] = 9, ["\xEA"] = 9,
+    ["\xCB"] = 10, ["\xEB"] = 10, ["\xCC"] = 11, ["\xEC"] = 11, ["\xCD"] = 12, ["\xED"] = 12,
+    ["\xCE"] = 13, ["\xEE"] = 13, ["\xCF"] = 14, ["\xEF"] = 14, ["\xD0"] = 15, ["\xF0"] = 15,
+    ["\xD1"] = 16, ["\xF1"] = 16, ["\xD2"] = 17, ["\xF2"] = 17, ["\xD3"] = 18, ["\xF3"] = 18,
+    ["\xD4"] = 19, ["\xF4"] = 19, ["\xD5"] = 20, ["\xF5"] = 20, ["\xD6"] = 21, ["\xF6"] = 21,
+    ["\xD7"] = 22, ["\xF7"] = 22, ["\xD8"] = 23, ["\xF8"] = 23, ["\xDF"] = 24, ["\xFF"] = 24
 }
 
 local currentBlip = nil
@@ -123,6 +123,7 @@ local waypointInit = false
 local pendingCoords = nil
 local activeTarget = nil
 local cursorEnabled = false
+local CURSOR = { on = false, fg = true, refresh = false, t = 0 }
 
 local coordHistory = {}
 local HISTORY_MAX = 30
@@ -639,7 +640,43 @@ imgui.OnInitialize(function()
     applyTheme(S)
 end)
 
-imgui.OnFrame(function() return ui.window[0] end, function()
+local menuFrame = imgui.OnFrame(function()
+    if not ui.window[0] and CURSOR.on then
+        CURSOR.on = false
+        if not sampIsChatInputActive() and not sampIsDialogActive() then
+            pcall(sampToggleCursor, false)
+        end
+    end
+    return ui.window[0]
+end, function(player)
+    local freeLook = isKeyDown(32) and not imgui.GetIO().WantTextInput
+        and not sampIsChatInputActive() and not sampIsDialogActive()
+    player.HideCursor = true
+
+    local okFg, fg = pcall(isGameWindowForeground)
+    if okFg then
+        if fg and not CURSOR.fg then CURSOR.refresh = true end
+        CURSOR.fg = fg
+    end
+    if CURSOR.refresh then
+        CURSOR.refresh = false
+        if CURSOR.on then
+            pcall(sampToggleCursor, false)
+            CURSOR.on = false
+        end
+    end
+
+    if CURSOR.on and os.clock() - CURSOR.t > 1 then
+        CURSOR.t = os.clock()
+        pcall(sampToggleCursor, true)
+    end
+
+    local wantCursor = not freeLook
+    if wantCursor ~= CURSOR.on then
+        CURSOR.on = wantCursor
+        pcall(sampToggleCursor, wantCursor)
+    end
+
     local sw, sh = getScreenResolution()
 
     local ns = calcScale()
@@ -789,7 +826,11 @@ imgui.OnFrame(function() return ui.window[0] end, function()
         imgui.EndChild()
     end
     imgui.End()
+
+    pcall(imgui.SetMouseCursor, imgui.lib.ImGuiMouseCursor_None)
+    pcall(function() imgui.GetIO().MouseDrawCursor = false end)
 end)
+menuFrame.HideCursor = true
 
 function setClipboardTextUnicode(text)
     local len = ffi.C.MultiByteToWideChar(1251, 0, text, -1, nil, 0)
@@ -1145,6 +1186,7 @@ function toggleGameCursor(toggle)
         sampSetCursorMode(3)
     else
         sampToggleCursor(false)
+        CURSOR.on = false
     end
     cursorEnabled = toggle
 end
@@ -1273,8 +1315,8 @@ function processDialogs()
 end
 
 function getSectorFromCoords(x, y)
-    local col = math.floor((x + 3000) / SQUARE_SIZE) + 1
-    local row = math.floor((3000 - y) / SQUARE_SIZE) + 1
+    local col = math.ceil((x + 3000) / SQUARE_SIZE)
+    local row = math.ceil((3000 - y) / SQUARE_SIZE)
 
     col = math.max(1, math.min(GRID_STAGES, col))
     row = math.max(1, math.min(#letters, row))
@@ -1441,10 +1483,34 @@ addEventHandler("onScriptTerminate", function(scr, quit)
 end)
 
 addEventHandler("onWindowMessage", function(msg, wparam, lparam)
-    if (msg == 0x100 or msg == 0x101) and wparam == vkeys.VK_ESCAPE and ui.window[0] then
+    if msg == 0x0007 or msg == 0x0005 or msg == 0x0006 or msg == 0x001C then
+        CURSOR.refresh = true
+    end
+
+    if not ui.window[0] then return end
+
+    if (msg == 0x100 or msg == 0x101) and wparam == vkeys.VK_ESCAPE then
         consumeWindowMessage(true, false)
         if msg == 0x101 then
             ui.window[0] = false
         end
+        return
+    end
+
+    local okIo, io = pcall(imgui.GetIO)
+    if not okIo or not io then return end
+
+    local wantKeyboard = io.WantCaptureKeyboard or io.WantTextInput
+    local wantMouse = io.WantCaptureMouse and not (isKeyDown(32) and not io.WantTextInput)
+
+    if wantKeyboard and (msg == 0x0100 or msg == 0x0102 or msg == 0x0104 or msg == 0x0106) then
+        consumeWindowMessage(true, true)
+        return
+    end
+
+    local isMouseUp = (msg == 0x0202 or msg == 0x0205 or msg == 0x0208 or msg == 0x020C)
+    if wantMouse and (msg >= 0x0200 and msg <= 0x020E) and not isMouseUp then
+        consumeWindowMessage(true, true)
+        return
     end
 end)

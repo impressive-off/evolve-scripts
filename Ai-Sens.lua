@@ -157,6 +157,8 @@ end
 local window = new.bool(false)
 local V4, V2 = imgui.ImVec4, imgui.ImVec2
 
+local CURSOR = { on = false, fg = true, refresh = false, t = 0 }
+
 local COL = {
     accent = V4(0.53, 0.67, 0.38, 1.00),
     red = V4(0.86, 0.28, 0.28, 1.00),
@@ -249,12 +251,38 @@ imgui.OnInitialize(function()
     imgui.GetIO().IniFilename = nil
 end)
 
-local mainWindowFrame = imgui.OnFrame(function() return window[0] end, function(player)
-    player.HideCursor = not window[0]
-    if isKeyDown(32) and player.HideCursor == false then
-        player.HideCursor = true
-    elseif not isKeyDown(32) and player.HideCursor == true and window[0] then
-        player.HideCursor = false
+local mainWindowFrame = imgui.OnFrame(function()
+    if not window[0] and CURSOR.on then
+        CURSOR.on = false
+        pcall(sampToggleCursor, false)
+    end
+    return window[0]
+end, function(player)
+    local freeLook = isKeyDown(32) and not imgui.GetIO().WantTextInput
+    player.HideCursor = true
+
+    local okFg, fg = pcall(isGameWindowForeground)
+    if okFg then
+        if fg and not CURSOR.fg then CURSOR.refresh = true end
+        CURSOR.fg = fg
+    end
+    if CURSOR.refresh then
+        CURSOR.refresh = false
+        if CURSOR.on then
+            pcall(sampToggleCursor, false)
+            CURSOR.on = false
+        end
+    end
+
+    if CURSOR.on and os.clock() - CURSOR.t > 1 then
+        CURSOR.t = os.clock()
+        pcall(sampToggleCursor, true)
+    end
+
+    local wantCursor = not freeLook
+    if wantCursor ~= CURSOR.on then
+        CURSOR.on = wantCursor
+        pcall(sampToggleCursor, wantCursor)
     end
 
     local sx, sy = getScreenResolution()
@@ -336,18 +364,44 @@ local mainWindowFrame = imgui.OnFrame(function() return window[0] end, function(
 
     imgui.PopStyleVar(7)
     imgui.PopStyleColor(#colors)
+
+    pcall(imgui.SetMouseCursor, imgui.lib.ImGuiMouseCursor_None)
+    pcall(function() imgui.GetIO().MouseDrawCursor = false end)
 end)
 mainWindowFrame.HideCursor = true
 
 addEventHandler("onWindowMessage", function(msg, wparam, lparam)
+    if msg == 0x0007 or msg == 0x0005 or msg == 0x0006 or msg == 0x001C then
+        CURSOR.refresh = true
+    end
+
+    if not window[0] then return end
+
     if wparam == 27 then
-        if window[0] then
-            if msg == wm.WM_KEYDOWN then
-                consumeWindowMessage(true, false)
-            elseif msg == wm.WM_KEYUP then
-                window[0] = false
-            end
+        if msg == wm.WM_KEYDOWN then
+            consumeWindowMessage(true, false)
+            return
+        elseif msg == wm.WM_KEYUP then
+            window[0] = false
+            return
         end
+    end
+
+    local okIo, io = pcall(imgui.GetIO)
+    if not okIo or not io then return end
+
+    local wantKeyboard = io.WantCaptureKeyboard or io.WantTextInput
+    local wantMouse = io.WantCaptureMouse and not (isKeyDown(32) and not io.WantTextInput)
+
+    if wantKeyboard and (msg == 0x0100 or msg == 0x0102 or msg == 0x0104 or msg == 0x0106) then
+        consumeWindowMessage(true, true)
+        return
+    end
+
+    local isMouseUp = (msg == 0x0202 or msg == 0x0205 or msg == 0x0208 or msg == 0x020C)
+    if wantMouse and (msg >= 0x0200 and msg <= 0x020E) and not isMouseUp then
+        consumeWindowMessage(true, true)
+        return
     end
 end)
 
@@ -372,5 +426,8 @@ function main()
 end
 
 function onScriptTerminate(scr, quit)
-    if scr == thisScript() then restore() end
+    if scr == thisScript() then
+        restore()
+        if CURSOR.on then pcall(sampToggleCursor, false) end
+    end
 end

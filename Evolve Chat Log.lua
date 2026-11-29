@@ -50,6 +50,11 @@ ffi.cdef[[
     int SHGetFolderPathA(void* hwnd, int csidl, void* hToken, uint32_t dwFlags, char* pszPath);
 ]]
 
+ffi.cdef[[
+    void* CreateFileA(const char* lpFileName, uint32_t dwDesiredAccess, uint32_t dwShareMode, void* lpSecurityAttributes, uint32_t dwCreationDisposition, uint32_t dwFlagsAndAttributes, void* hTemplateFile);
+    bool CloseHandle(void* hObject);
+]]
+
 local shell32 = ffi.load("shell32")
 
 local pathsToCheck = {}
@@ -327,7 +332,7 @@ local function matchesTabFilterParsed(v, tabIdx)
     if tabIdx == 1 then return true
     elseif tabIdx == 2 then return v.isPun
     elseif tabIdx == 3 then return v.isSms
-    elseif tabIdx == 4 then return true
+    elseif tabIdx == 4 then return v.isRad == nil or v.isRad
     elseif tabIdx == 5 then return v.isAd
     end
     return true
@@ -420,6 +425,23 @@ if not doesDirectoryExist(eLogsPath) then createDirectory(eLogsPath) end
 if not doesDirectoryExist(logPath) then createDirectory(logPath) end
 if not doesDirectoryExist(dateLogPath) then createDirectory(dateLogPath) end
 
+local lockHandle = nil
+
+local function tryAcquireWriterLock()
+    if lockHandle ~= nil then return true end
+    local h = ffi.C.CreateFileA(logPath .. "writer.lock", 0x40000000, 0, nil, 4, 0x80, nil)
+    if h == ffi.cast("void*", -1) then return false end
+    lockHandle = h
+    return true
+end
+
+local function releaseWriterLock()
+    if lockHandle ~= nil then
+        ffi.C.CloseHandle(lockHandle)
+        lockHandle = nil
+    end
+end
+
 local directIni = "Evolve-ChatLog.ini"
 local mainIni = inicfg.load({
     settings = {
@@ -455,6 +477,15 @@ local lastScrollY = 0
 local SearchInputActive = false
 
 local pendingClose = false
+
+local CURSOR = { on = false, fg = true, refresh = false, t = 0 }
+
+local DatesWinState = imgui.new.bool(false)
+local DatesSearch = imgui.new.char[128]('')
+local AllDates = {}
+local FULL_LOG_NAME = "fullchatlog"
+local FULL_LOG_TAIL = 5 * 1024 * 1024
+local RU_WDAY = {[1] = "Вс", [2] = "Пн", [3] = "Вт", [4] = "Ср", [5] = "Чт", [6] = "Пт", [7] = "Сб"}
 
 local WM_KEYFIRST, WM_KEYLAST = 0x0100, 0x0109
 local WM_MOUSEFIRST, WM_MOUSELAST = 0x0200, 0x020E
@@ -569,18 +600,47 @@ function updateFileList()
     LogFiles = temp
 end
 
+function updateAllDates()
+    AllDates = {}
+    local seen = {}
+    local findData = ffi.new("WIN32_FIND_DATAA")
+    local hFind = ffi.C.FindFirstFileA(dateLogPath .. "*", findData)
+    if hFind ~= ffi.cast("void*", -1) then
+        repeat
+            local fileName = ffi.string(findData.cFileName)
+            local dateStr = fileName:match("^(%d+%-%d+%-%d+)")
+            if dateStr and not seen[dateStr] then
+                local d, m, y = dateStr:match("^(%d+)%-(%d+)%-(%d+)$")
+                if d and m and y then
+                    seen[dateStr] = true
+                    table.insert(AllDates, {
+                        name = dateStr,
+                        time = os.time({day = tonumber(d), month = tonumber(m), year = tonumber(y), hour = 0, min = 0, sec = 0})
+                    })
+                end
+            end
+        until not ffi.C.FindNextFileA(hFind, findData)
+        ffi.C.FindClose(hFind)
+    end
+    table.sort(AllDates, function(a, b) return a.time > b.time end)
+end
+
 function loadLogFile(dateStr, isAutoUpdate)
     if not dateStr or dateStr == "" then return end
     SelectedDate = dateStr
-    
-    local folderPath = dateLogPath .. dateStr .. "\\"
-    local targetFile = getTargetFileName(activeTab)
-    local fullFilePath = folderPath .. targetFile
-    
-    if not doesFileExist(fullFilePath) then
-        fullFilePath = folderPath .. "chatlog.txt"
+
+    local isFull = (dateStr == FULL_LOG_NAME)
+    local fullFilePath
+    if isFull then
+        fullFilePath = logPath .. "fullchatlog.txt"
+    else
+        local folderPath = dateLogPath .. dateStr .. "\\"
+        fullFilePath = folderPath .. getTargetFileName(activeTab)
+        if not doesFileExist(fullFilePath) then
+            fullFilePath = folderPath .. "chatlog.txt"
+        end
     end
-    
+
     if doesFileExist(fullFilePath) then
         local f = io.open(fullFilePath, "r")
         if f then
@@ -588,24 +648,37 @@ function loadLogFile(dateStr, isAutoUpdate)
                 FileContent = {}
                 FilteredContent = {}
                 lastLoadedPos = 0
+                if isFull then
+                    local size = f:seek("end")
+                    if size > FULL_LOG_TAIL then
+                        f:seek("set", size - FULL_LOG_TAIL)
+                        f:read("*l")
+                    else
+                        f:seek("set", 0)
+                    end
+                end
             else
                 f:seek("set", lastLoadedPos)
             end
 
             local q = safe_decode_search()
             for line in f:lines() do
-                local low = cp1251_lower(line)
+                local parseLine = isFull and (line:gsub("^%[(%d%d:%d%d:%d%d) / [%d%.]+%]", "[%1]")) or line
+                local low = cp1251_lower(parseLine)
+                local rad = nil
+                if isFull then rad = isRadio(parseLine) end
                 local item = {
                     raw = line,
                     low = low,
-                    isPun = isPunishment(line),
-                    isSms = isSms(line),
-                    isAd = isAd(line),
+                    isPun = isPunishment(parseLine),
+                    isSms = isSms(parseLine),
+                    isAd = isAd(parseLine),
+                    isRad = rad,
                     isState = isStateMessage(low),
                     isCyan = isCyanMessage(low)
                 }
                 table.insert(FileContent, item)
-                
+
                 if isAutoUpdate then
                     if matchesTabFilterParsed(item, activeTab) then
                         if q == "" or item.low:find(q, 1, true) then
@@ -617,9 +690,9 @@ function loadLogFile(dateStr, isAutoUpdate)
             lastLoadedPos = f:seek("end")
             f:close()
 
-            if not isAutoUpdate then 
-                NeedScroll = true 
-                userScrolledUp = false 
+            if not isAutoUpdate then
+                NeedScroll = true
+                userScrolledUp = false
                 needRefilter = true
             end
         end
@@ -643,11 +716,15 @@ local function ensureTodaySelected()
 end
 
 function onWindowMessage(msg, wparam, lparam)
+    if msg == 0x0007 or msg == 0x0005 or msg == 0x0006 or msg == 0x001C then
+        CURSOR.refresh = true
+    end
+
     if not WinState[0] then return end
 
     local io = imgui.GetIO()
-    local wantKeyboard = io.WantCaptureKeyboard or io.WantTextInput
-    local wantMouse = io.WantCaptureMouse
+    local wantKeyboard = io.WantTextInput
+    local wantMouse = io.WantCaptureMouse and not (isKeyDown(vkeys.VK_SPACE) and not io.WantTextInput)
 
     if wparam == vkeys.VK_ESCAPE then
         if msg == 0x0100 or msg == 0x0104 then
@@ -665,7 +742,8 @@ function onWindowMessage(msg, wparam, lparam)
         return
     end
 
-    if wantMouse and (msg >= WM_MOUSEFIRST and msg <= WM_MOUSELAST) then
+    local isMouseUp = (msg == 0x0202 or msg == 0x0205 or msg == 0x0208 or msg == 0x020C)
+    if wantMouse and (msg >= WM_MOUSEFIRST and msg <= WM_MOUSELAST) and not isMouseUp then
         consumeWindowMessage(true, true)
         return
     end
@@ -695,9 +773,40 @@ imgui.OnInitialize(function()
     imgui.GetIO().FontGlobalScale = scale
 end)
 
-imgui.OnFrame(function() return WinState[0] end, function(player)
-    player.HideCursor = false
-    player.LockPlayer = true
+imgui.OnFrame(function()
+    if not WinState[0] and CURSOR.on then
+        CURSOR.on = false
+        pcall(sampToggleCursor, false)
+    end
+    return WinState[0]
+end, function(player)
+    local freeLook = isKeyDown(vkeys.VK_SPACE) and not imgui.GetIO().WantTextInput
+    player.HideCursor = true
+    player.LockPlayer = false
+
+    local okFg, fg = pcall(isGameWindowForeground)
+    if okFg then
+        if fg and not CURSOR.fg then CURSOR.refresh = true end
+        CURSOR.fg = fg
+    end
+    if CURSOR.refresh then
+        CURSOR.refresh = false
+        if CURSOR.on then
+            pcall(sampToggleCursor, false)
+            CURSOR.on = false
+        end
+    end
+
+    if CURSOR.on and os.clock() - CURSOR.t > 1 then
+        CURSOR.t = os.clock()
+        pcall(sampToggleCursor, true)
+    end
+
+    local wantCursor = not freeLook
+    if wantCursor ~= CURSOR.on then
+        CURSOR.on = wantCursor
+        pcall(sampToggleCursor, wantCursor)
+    end
 
     ensureTodaySelected()
     local sw, sh = getScreenResolution()
@@ -762,10 +871,7 @@ imgui.OnFrame(function() return WinState[0] end, function(player)
             elseif activeTab == 4 then mainIni.settings.save_radio = currentSaveBool[0]
             elseif activeTab == 5 then mainIni.settings.save_ads = currentSaveBool[0]
             end
-            inicfg.save(mainIni, directIni)
-            
-            local statusText = currentSaveBool[0] and "{00FF00}включено" or "{FF0000}выключено"
-            sampAddChatMessage(string.format("{4A90E2}[ChatLog] {FFFFFF}%s %s", checkboxText, statusText), -1)
+            inicfg.save(mainIni, directIni)        
             
             if currentSaveBool[0] and doesFileExist(nativeLogPath) then
                 local f = io.open(nativeLogPath, "r")
@@ -872,6 +978,15 @@ imgui.OnFrame(function() return WinState[0] end, function(player)
                 imgui.SameLine(S(120))
                 imgui.TextColored(not folderExists and imgui.ImVec4(0.65, 0.15, 0.15, 1.0) or imgui.ImVec4(0.0, 1.0, 0.2, 1.0), safe_u8(dayName))
             end
+
+            imgui.Separator()
+            imgui.PushStyleColor(imgui.Col.Text, imgui.ImVec4(0.2, 0.8, 0.7, 1.0))
+            if imgui.Selectable(safe_u8"Лог по датам" .. "##alldates") then
+                updateAllDates()
+                DatesWinState[0] = true
+                imgui.CloseCurrentPopup()
+            end
+            imgui.PopStyleColor()
             imgui.EndPopup()
         end
     imgui.EndChild()
@@ -905,7 +1020,7 @@ imgui.OnFrame(function() return WinState[0] end, function(player)
                     copiedIndex = i; copyType = "[Copied + Time]"; showCopiedUntil = os.clock() + 1.2
                     sampAddChatMessage("{4A90E2}[ChatLog] {FFFFFF}Текст со временем скопирован в буфер обмена", -1)
                 elseif imgui.IsMouseClicked(0) then
-                    local cleanLine = displayLine:sub(12) 
+                    local cleanLine = displayLine:gsub("^%[[^%]]+%]%s*", "")
                     setClipboard(cleanLine) 
                     copiedIndex = i; copyType = "[Copied]"; showCopiedUntil = os.clock() + 1.2
                     sampAddChatMessage("{4A90E2}[ChatLog] {FFFFFF}Текст скопирован в буфер обмена", -1)
@@ -1016,6 +1131,56 @@ imgui.OnFrame(function() return WinState[0] end, function(player)
     lastScrollY = imgui.GetScrollY() 
     imgui.EndChild()
     imgui.End()
+
+    pcall(imgui.SetMouseCursor, imgui.lib.ImGuiMouseCursor_None)
+    pcall(function() imgui.GetIO().MouseDrawCursor = false end)
+end)
+
+imgui.OnFrame(function() return WinState[0] and DatesWinState[0] end, function(player)
+    player.HideCursor = true
+    player.LockPlayer = false
+
+    local sw, sh = getScreenResolution()
+    imgui.SetNextWindowPos(imgui.ImVec2(sw / 2, sh / 2), imgui.Cond.FirstUseEver, imgui.ImVec2(0.5, 0.5))
+    imgui.SetNextWindowSize(imgui.ImVec2(S(520), S(620)), imgui.Cond.FirstUseEver)
+    imgui.Begin(safe_u8"Лог по датам" .. "##dates_win", DatesWinState, imgui.WindowFlags.NoCollapse)
+
+    imgui.PushItemWidth(-1)
+    imgui.InputTextWithHint("##dsh", safe_u8"Поиск даты, например 10-2026 или 24-10...", DatesSearch, 128)
+    imgui.PopItemWidth()
+    if imgui.IsItemClicked() then imgui.SetKeyboardFocusHere(-1) end
+    local q = ffi.string(DatesSearch):lower()
+
+    imgui.Spacing()
+    imgui.Separator()
+    imgui.TextColored(imgui.ImVec4(0.2, 0.8, 0.7, 1.0), safe_u8"ЛОГИ ПО ДАТАМ")
+
+    local list = {}
+    for _, d in ipairs(AllDates) do
+        if q == "" or d.name:find(q, 1, true) then table.insert(list, d) end
+    end
+    imgui.SameLine()
+    imgui.TextDisabled(string.format("(%d)", #list))
+
+    imgui.BeginChild("DatesList", imgui.ImVec2(0, 0), true)
+    if #list == 0 then imgui.TextDisabled(safe_u8"Ничего не найдено") end
+    local clip = imgui.ImGuiListClipper(#list)
+    while clip:Step() do
+        for i = clip.DisplayStart + 1, clip.DisplayEnd do
+            local d = list[i]
+            local isSel = (SelectedDate == d.name)
+            if isSel then imgui.PushStyleColor(imgui.Col.Text, imgui.ImVec4(1.0, 0.3, 0.3, 1.0)) end
+            if imgui.Selectable(safe_u8(d.name .. ".txt") .. "##dt" .. i, isSel) then
+                loadLogFile(d.name, false)
+            end
+            if isSel then imgui.PopStyleColor() end
+            imgui.SameLine(S(200))
+            imgui.TextColored(imgui.ImVec4(0.0, 1.0, 0.2, 1.0), safe_u8(RU_WDAY[os.date("*t", d.time).wday]))
+        end
+    end
+    imgui.EndChild()
+
+    imgui.End()
 end)
 
 function main()
@@ -1049,7 +1214,7 @@ function main()
 
     sampRegisterChatCommand("clog", toggleMenu)
     sampRegisterChatCommand("chatlog", toggleMenu)
-	sampRegisterChatCommand("smslog", function()
+    sampRegisterChatCommand("smslog", function()
         if WinState[0] and activeTab == 3 then
             WinState[0] = false
         else
@@ -1068,7 +1233,11 @@ function main()
         wait(0)
 
         if pendingClose then
-            WinState[0] = false
+            if DatesWinState[0] then
+                DatesWinState[0] = false
+            else
+                WinState[0] = false
+            end
             pendingClose = false
         end
         
@@ -1080,6 +1249,7 @@ function main()
         if WinState[0] ~= lastWinState then
             if not WinState[0] then
                 closedTime = os.clock()
+                DatesWinState[0] = false
             end
             lastWinState = WinState[0]
         end
@@ -1088,7 +1258,15 @@ function main()
             local f = io.open(nativeLogPath, "r")
             if f then
                 local currentSize = f:seek("end")
-                if currentSize > lastChatlogSize then
+                local isWriter = tryAcquireWriterLock()
+
+                if currentSize < lastChatlogSize then
+                    lastChatlogSize = 0
+                end
+
+                if currentSize > lastChatlogSize and not isWriter then
+                    lastChatlogSize = currentSize
+                elseif currentSize > lastChatlogSize then
                     f:seek("set", lastChatlogSize)
                     local newLines = {}
                     for line in f:lines() do
@@ -1187,4 +1365,10 @@ function main()
             lastUpdate = os.clock()
         end
     end
+end
+
+function onScriptTerminate(scr, quitGame)
+    if scr ~= thisScript() then return end
+    releaseWriterLock()
+    if CURSOR.on then pcall(sampToggleCursor, false) end
 end
